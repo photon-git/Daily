@@ -65,9 +65,10 @@ RV_HDR  = 139    # 标题行
 RV_CH   = 164    # 列名行
 RV_ROW  = 248    # 数据行
 
-# 复盘表列宽（5列，合计 TBL_W）
-rv_cw = [507, 338, 341, 320, 0]
-rv_cw[4] = TBL_W - sum(rv_cw[:4])   # 341
+# 复盘表列宽（5列，合计 TBL_W）：加宽说明，保留日期和数值字号。
+rv_cw = [460, 280, 280, 300, 530]
+ALERT_FONT_PX = round(36 * DPI / 72)   # 与表内36pt文字一致，而不是原来的36px
+REASON_FONT_PX = round(34 * DPI / 72)
 
 # ── 固定 Y 锚点 ──────────────────────────────────────────
 HDR_H      = 220    # logo 区
@@ -102,15 +103,12 @@ def _img(path):
         _IC[path] = mpimg.imread(path) if os.path.exists(path) else None
     return _IC[path]
 
-# ── Pillow 文字渲染（自动换行，绝对不溢出）───────────────
+# ── Pillow 文字渲染（测量与绘制共用布局，按内容增加行高）───
 from PIL import Image as PI, ImageDraw as PD, ImageFont as PF
 
-def _pil_cell(text, cw, ch, fs, color, bg, bold=True, pad=48):
-    PAD = pad
-    img = PI.new("RGBA", (int(cw), int(ch)))
-    r,g,b = tuple(int(bg.lstrip('#')[i:i+2],16) for i in (0,2,4))
-    img.paste((r,g,b,255), [0,0,int(cw),int(ch)])
-    draw = PD.Draw(img)
+def _cell_layout(text, cw, fs, bold=True, pad=32, vertical_pad=28):
+    text = '/' if text is None or text == '' else str(text)
+    draw = PD.Draw(PI.new('RGB', (1, 1)))
     pf = None
     cands = ([FONT_B, FONT_H, FONT_R, FONT_FB] if bold else [FONT_R, FONT_B, FONT_FB])
     for p in cands:
@@ -118,23 +116,42 @@ def _pil_cell(text, cw, ch, fs, color, bg, bold=True, pad=48):
             try: pf = PF.truetype(p, fs); break
             except: pass
     if pf is None: pf = PF.load_default()
-    lines, cur = [], ""
-    for ch_ in text:
-        test = cur + ch_
-        bb = draw.textbbox((0,0), test, font=pf)
-        if bb[2] > cw - PAD*2 and cur:
-            lines.append(cur); cur = ch_
-        else:
-            cur = test
-    if cur: lines.append(cur)
-    lh = fs + 10
-    ty = int((ch - len(lines)*lh) / 2)
+    lines = []
+    no_line_start = set('，。！？、；：）》」』”’,.!?;:)]}')
+    for paragraph in text.split('\n'):
+        cur = ''
+        for ch_ in paragraph:
+            test = cur + ch_
+            if draw.textlength(test, font=pf) > cw - pad*2 and cur:
+                if ch_ in no_line_start and draw.textlength(test, font=pf) <= cw - pad:
+                    # 标点可略占留白，避免句号单独换到一行，仍不越过单元格边界。
+                    cur = test
+                elif ch_ in no_line_start and len(cur) > 1:
+                    lines.append(cur[:-1]); cur = cur[-1] + ch_
+                else:
+                    lines.append(cur); cur = ch_
+            else:
+                cur = test
+        lines.append(cur)
+    glyph_h = max(fs, max(draw.textbbox((0, 0), line or '国', font=pf)[3] - draw.textbbox((0, 0), line or '国', font=pf)[1] for line in lines))
+    lh = glyph_h + 12
+    content_h = len(lines)*lh - 12
+    return {'font': pf, 'lines': lines, 'line_height': lh,
+            'content_height': content_h, 'height': content_h + 2*vertical_pad}
+
+
+def _pil_cell(text, cw, ch, fs, color, bg, bold=True, pad=32):
+    layout = _cell_layout(text, cw, fs, bold=bold, pad=pad)
+    if layout['height'] > ch:
+        raise ValueError('单元格高度不足，无法完整显示文字')
+    img = PI.new('RGBA', (int(cw), int(ch)), bg)
+    draw = PD.Draw(img)
+    ty = int((ch - layout['content_height']) / 2)
     cr,cg,cb = tuple(int(color.lstrip('#')[i:i+2],16) for i in (0,2,4))
-    for line in lines:
-        bb = draw.textbbox((0,0), line, font=pf)
-        tx = int((cw - (bb[2]-bb[0])) / 2)
-        draw.text((tx, ty), line, font=pf, fill=(cr,cg,cb,255))
-        ty += lh
+    for line in layout['lines']:
+        tx = int((cw - draw.textlength(line, font=layout['font'])) / 2)
+        draw.text((tx, ty), line, font=layout['font'], fill=(cr,cg,cb,255), anchor='lt')
+        ty += layout['line_height']
     return np.array(img) / 255.0
 
 
@@ -142,11 +159,18 @@ def render_daily_png(data: dict, output_path: str = None) -> str:
     n_fc = len(data.get("forecast", []))
     n_rv = len(data.get("review",   []))
 
-    # 总高度由行数决定（标准 3+1 = 2420）
-    fc_tbl_h = FC_TH1 + FC_TH2 + n_fc * FC_ROW
-    rv_tbl_h = RV_HDR + RV_CH  + n_rv * RV_ROW
+    forecasts = data.get('forecast', [])
+    reviews = data.get('review', [])
+    def is_alert(row):
+        return row.get('is_alert') is True or row.get('label') == '预警信息'
+    fc_heights = [max(FC_ROW, _cell_layout(row.get('value', '/'), TBL_W-COL1_W, ALERT_FONT_PX)['height']) if is_alert(row) else FC_ROW for row in forecasts]
+    rv_heights = [max(RV_ROW, _cell_layout(row.get('reason', '/'), rv_cw[4], REASON_FONT_PX)['height']) for row in reviews]
+    fc_tbl_h = FC_TH1 + FC_TH2 + sum(fc_heights)
+    rv_tbl_h = RV_HDR + RV_CH + sum(rv_heights)
     rv_tbl_y = FC_TBL_Y + fc_tbl_h + 60   # 60px 间隔
     TOT_H    = rv_tbl_y + rv_tbl_h + 20
+    if TOT_H > 16000:
+        raise ValueError('说明文字过长，海报高度超过16000像素，请分段生成')
 
     fig = plt.figure(figsize=(PX_W/DPI, TOT_H/DPI), dpi=DPI)
     ax  = fig.add_axes([0, 0, 1, 1])
@@ -251,8 +275,8 @@ def render_daily_png(data: dict, output_path: str = None) -> str:
 
         # 数据行
         for i, row in enumerate(rows):
-            y0       = ys + FC_TH1 + FC_TH2 + i * FC_ROW
-            is_last  = (i == len(rows) - 1)
+            y0       = ys + FC_TH1 + FC_TH2 + sum(fc_heights[:i])
+            row_h    = fc_heights[i]
             val      = row.get("value",         "/")
             heating = row.get("heating_value", "")
             heating_ratio = row.get("heating_ratio", "")
@@ -261,26 +285,26 @@ def render_daily_png(data: dict, output_path: str = None) -> str:
             # ratio = row.get("cooling_ratio", "")
 
             # 标签列
-            C(ax.add_patch(mpatches.Rectangle((TBL_X, y0), COL1_W, FC_ROW,
+            C(ax.add_patch(mpatches.Rectangle((TBL_X, y0), COL1_W, row_h,
                            facecolor=CELL_B, edgecolor=BORDER, lw=0.8, zorder=2)))
-            ax.text(TBL_X+COL1_W/2, y0+FC_ROW/2, row.get("label",""),
+            ax.text(TBL_X+COL1_W/2, y0+row_h/2, row.get("label",""),
                     ha='center', va='center', fontproperties=_fp(36,'h'), color=DARK, zorder=3)
 
-            if is_last:
+            if is_alert(row):
                 # 预警信息合并右侧三列（冬夏共用）。
                 span_w = COL2_W + COL3_W + COL4_W
-                C(ax.add_patch(mpatches.Rectangle((x_c1, y0), span_w, FC_ROW,
+                C(ax.add_patch(mpatches.Rectangle((x_c1, y0), span_w, row_h,
                                facecolor=CELL_W, edgecolor=BORDER, lw=0.8, zorder=2)))
                 if val and val != "/":
-                    img_arr = _pil_cell(val, span_w, FC_ROW, 36, BORDER, CELL_W)
+                    img_arr = _pil_cell(val, span_w, row_h, ALERT_FONT_PX, DARK, CELL_W, bold=True)
                     im = ax.imshow(img_arr,
-                                   extent=[x_c1, x_c1+span_w, y0+FC_ROW, y0],
+                                   extent=[x_c1, x_c1+span_w, y0+row_h, y0],
                                    aspect='auto', zorder=3)
                     im.set_clip_path(clip); im.set_clip_on(True)
-                    C(ax.add_patch(mpatches.Rectangle((x_c1, y0), span_w, FC_ROW,
+                    C(ax.add_patch(mpatches.Rectangle((x_c1, y0), span_w, row_h,
                                    facecolor='none', edgecolor=BORDER, lw=0.8, zorder=5)))
                 else:
-                    ax.text(x_c1+span_w/2, y0+FC_ROW/2, "/",
+                    ax.text(x_c1+span_w/2, y0+row_h/2, "/",
                             ha='center', va='center', fontproperties=_fp(36,'b'),
                             color=DARK, zorder=3)
             else:
@@ -340,6 +364,7 @@ def render_daily_png(data: dict, output_path: str = None) -> str:
 
         # 数据行
         for ri, row in enumerate(rows):
+            row_h = rv_heights[ri]
             cells   = [row.get("date",""), row.get("actual",""),
                        row.get("forecast",""), row.get("accuracy",""), row.get("reason","")]
             is_last = (ri == len(rows)-1)
@@ -347,24 +372,24 @@ def render_daily_png(data: dict, output_path: str = None) -> str:
             for ci, (cw, cell) in enumerate(zip(rv_cw, cells)):
                 bg = "#FFFFFF" if is_last else (CELL_B if ci==0 else CELL_W)
                 if ci == 4:
-                    arr = _pil_cell(cell, cw, RV_ROW, 40, DARK, bg)
-                    im  = ax.imshow(arr, extent=[x, x+cw, y+RV_ROW, y],
+                    arr = _pil_cell(cell, cw, row_h, REASON_FONT_PX, DARK, bg, bold=True)
+                    im  = ax.imshow(arr, extent=[x, x+cw, y+row_h, y],
                                     aspect='auto', zorder=3)
                     im.set_clip_path(rv_clip); im.set_clip_on(True)
-                    R(ax.add_patch(mpatches.Rectangle((x, y), cw, RV_ROW,
+                    R(ax.add_patch(mpatches.Rectangle((x, y), cw, row_h,
                                    facecolor='none', edgecolor=BORDER, lw=0.8, zorder=4)))
                 else:
-                    R(ax.add_patch(mpatches.Rectangle((x, y), cw, RV_ROW,
+                    R(ax.add_patch(mpatches.Rectangle((x, y), cw, row_h,
                                    facecolor=bg, edgecolor=BORDER, lw=0.8, zorder=2)))
                     # 日期列直接显示原始文本（一行）
                     txt = cell
                     fc = "#aaaaaa" if txt in ("/","") else DARK
-                    t = ax.text(x+cw/2, y+RV_ROW/2, txt,
+                    t = ax.text(x+cw/2, y+row_h/2, txt,
                                 ha='center', va='center', fontproperties=_fp(36,'b'),
                                 color=fc, zorder=3, linespacing=1.4)
                     t.set_clip_path(rv_clip); t.set_clip_on(True)
                 x += cw
-            y += RV_ROW
+            y += row_h
 
         # 外框
         ax.add_patch(FancyBboxPatch((TBL_X, ys), TBL_W, rv_tbl_h,

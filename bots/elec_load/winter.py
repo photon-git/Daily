@@ -4,11 +4,12 @@ import os
 
 from .renderer import (
     np, plt, mpatches, FancyBboxPatch, LinearSegmentedColormap,
-    _fp, _img, _mpl_wrap, BJ_PATH, LM_PATH, JB_PATH,
+    _fp, _img, BJ_PATH, LM_PATH, JB_PATH,
     PX_W, DPI, TBL_X, TBL_W, COL0, COL1, COL2, RADIUS,
     HDR_H, TITLE_CY, META_Y, META_H, COL_HDR_H, ROW_H,
     WHITE, DARK, TEAL, TEAL_L, CELL_B, CELL_W, CELL_G, BORDER,
 )
+from .text_panel import layout_panel, draw_panel
 
 WINTER_COLOR = '#F5A12B'
 HISTORY_COLOR = '#FF0000'
@@ -39,27 +40,22 @@ def record_kind(data, field):
 
 
 def render_winter_png(data, output_path):
-    measure = plt.figure(figsize=(PX_W/DPI, 1), dpi=DPI)
-    try:
-        note_lines = []
-        for segment in str(data.get('note') or '').splitlines():
-            if segment.strip():
-                note_lines.extend(_mpl_wrap(measure, '　　'+segment.strip(), TBL_W-80, _fp(36,'b')))
-        coal = data.get('coal') or {}
-        coal_lines = _mpl_wrap(measure, '注：'+str(coal.get('note') or COAL_NOTE), TBL_W, _fp(27,'b'))
-    finally:
-        plt.close(measure)
+    coal = data.get('coal') or {}
+    note_layout=layout_panel(data.get('note') or '/',TBL_W,round(36*DPI/72))
+    footer_layout=layout_panel('注：'+str(coal.get('note') or COAL_NOTE),TBL_W,round(27*DPI/72),pad=0,vertical_pad=5,indent=False)
     table_y = 855
     table_h = COL_HDR_H+7*ROW_H
     legend_y = table_y+table_h+25
     note_y = legend_y+105
-    note_h = 110+60+max(1,len(note_lines))*58
+    note_h = 110+note_layout['height']
     coal_y = note_y+note_h+35
     coal_header, coal_col_header = 115, 129
     coal_rows = (129, 160, 160)
     coal_h = coal_header+coal_col_header+sum(coal_rows)
     footer_y = coal_y+coal_h+25
-    total_h = int(footer_y+len(coal_lines)*47+35)
+    total_h = int(footer_y+footer_layout['height']+35)
+    if total_h>12000:
+        raise ValueError('创新高说明过长，海报超过12000像素，请分批生成，避免绘图内存不足')
 
     fig = plt.figure(figsize=(PX_W/DPI,total_h/DPI),dpi=DPI)
     try:
@@ -150,9 +146,8 @@ def render_winter_png(data, output_path):
 
         clip=frame(note_y,note_h)
         cell(TBL_X,note_y,TBL_W,110,'公司经营区及各省市创新高情况',TEAL,clip,size=40,color=WHITE)
-        rect=mpatches.Rectangle((TBL_X,note_y+110),TBL_W,note_h-110,facecolor=WHITE,edgecolor='none',zorder=2); rect.set_clip_path(clip); ax.add_patch(rect)
-        for i,line in enumerate(note_lines or ['/']):
-            t=ax.text(TBL_X+40,note_y+140+i*58,line,va='top',fontproperties=_fp(36,'b'),color=DARK,zorder=4);t.set_clip_path(clip);t.set_clip_on(True)
+        note_image=ax.imshow(draw_panel(note_layout,justify=True),extent=[TBL_X,TBL_X+TBL_W,note_y+note_h,note_y+110],aspect='auto',zorder=4)
+        note_image.set_clip_path(clip);note_image.set_clip_on(True)
 
         clip=frame(coal_y,coal_h)
         cell(TBL_X,coal_y,TBL_W,coal_header,'电煤相关情况',TEAL,clip,size=40,color=WHITE)
@@ -170,8 +165,7 @@ def render_winter_png(data, output_path):
             cell(TBL_X+widths[0],y,widths[1],h,coal.get(key,'/'),CELL_B if i%2==0 else CELL_W,clip,size=40)
             cell(TBL_X+widths[0]+widths[1],y,widths[2],h,coal.get(change,'/'),CELL_B if i%2==0 else CELL_W,clip,size=40)
             y+=h
-        for i,line in enumerate(coal_lines):
-            ax.text(TBL_X,footer_y+i*47,line,va='top',fontproperties=_fp(27,'b'),color=DARK,zorder=4)
+        ax.imshow(draw_panel(footer_layout,background='#FFFFFF00',justify=True),extent=[TBL_X,TBL_X+TBL_W,footer_y+footer_layout['height'],footer_y],aspect='auto',zorder=4)
         os.makedirs(os.path.dirname(os.path.abspath(output_path)),exist_ok=True)
         fig.savefig(output_path,dpi=DPI,facecolor='none')
     finally:

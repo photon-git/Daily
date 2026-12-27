@@ -69,26 +69,25 @@ def parse_daily_report(raw_text: str) -> dict:
     client = OpenAI(
         api_key=os.environ.get("DEEPSEEK_API_KEY"),
         base_url="https://api.deepseek.com",
+        timeout=60.0,
+        max_retries=0,
     )
-    for attempt in range(3):
-        response = client.chat.completions.create(
-            model="deepseek-v4-flash",
-            max_tokens=4000,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user",   "content": raw_text},
-            ],
-            response_format={"type": "json_object"},
-        )
-        text = response.choices[0].message.content
-        text = text.strip() if text else ""
-        finish = response.choices[0].finish_reason
-        print(f"[daily parser] attempt={attempt+1} finish_reason={finish}")
-        print(f"[daily parser] raw response: {text[:500]}")
-        if text and finish != "length":
-            break
+    response = client.chat.completions.create(
+        model="deepseek-v4-flash",
+        max_tokens=4000,
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": raw_text},
+        ],
+        response_format={"type": "json_object"},
+    )
+    text = (response.choices[0].message.content or '').strip()
+    finish = response.choices[0].finish_reason
+    print(f"[daily parser] finish_reason={finish}")
     if not text:
-        raise ValueError("DeepSeek 连续返回空内容")
+        raise ValueError("DeepSeek 返回空内容，请稍后重试")
+    if finish != 'stop':
+        raise ValueError('DeepSeek 未完整返回日预测数据，请重试')
     match = re.search(r'\{.*\}', text, re.DOTALL)
     return json.loads(match.group() if match else text)
 

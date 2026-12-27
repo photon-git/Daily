@@ -136,20 +136,47 @@ def validate_record_marks(data, raw_text):
     return data
 
 
+def extract_record_note(raw_text):
+    """只截取可明确定位的创新高原文，找不到边界时交由原解析流程处理。"""
+    heading = re.search(r'公司经营区及各省市创新高情况\s*[：:]?\s*', raw_text)
+    if heading:
+        start = heading.end()
+    else:
+        anchor = re.search(r'今年\s*度[冬夏]\s*以来', raw_text)
+        if not anchor:
+            return ''
+        start = anchor.start()
+    rest = raw_text[start:]
+    ending = re.search(r'电煤相关情况|电煤统计|电煤情况|国网[（(]含蒙西[）)]电煤', rest)
+    note = rest[:ending.start()] if ending else rest
+    note = note.strip()
+    if '新高' not in note:
+        return ''
+    return note
+
+
 def parse_elec_load(raw_text: str, season: str = 'winter') -> dict:
     if season not in ('winter','summer'):
         raise ValueError('season 只能为 winter 或 summer')
     from datetime import datetime
     today = datetime.now().strftime("%Y年%m月%d日")
+    local_note = extract_record_note(raw_text) if season == 'winter' else ''
+    prompt = SYSTEM_PROMPT if season == 'winter' else SUMMER_SYSTEM_PROMPT
+    if local_note:
+        prompt += ('\n本地程序已完整提取创新高说明原文。本次 note 必须返回空字符串，'
+                   '不要重复输出长名单或省份次数；程序会原样回填。仍须阅读原文以正确提取公司经营区/全国整体的次数，'
+                   '不得用省级电网累计次数代替整体次数。')
     client = OpenAI(
         api_key=os.environ.get("DEEPSEEK_API_KEY"),
         base_url="https://api.deepseek.com",
+        timeout=60.0,
+        max_retries=0,
     )
     response = client.chat.completions.create(
         model="deepseek-v4-flash",
         max_tokens=4000,
         messages=[
-            {"role": "system", "content": SYSTEM_PROMPT if season=='winter' else SUMMER_SYSTEM_PROMPT},
+            {"role": "system", "content": prompt},
             {"role": "user",   "content": f"（今天是{today}，仅当输入中没有明确日期时才参考此日期）\n\n{raw_text}"},
         ],
         response_format={"type": "json_object"},
@@ -167,6 +194,8 @@ def parse_elec_load(raw_text: str, season: str = 'winter') -> dict:
         raise ValueError('预警日报解析结果必须是对象')
     data['season'] = season
     if season == 'winter':
+        if local_note:
+            data['note'] = local_note
         validate_record_marks(data,raw_text)
         if not isinstance(data.get('coal',{}),dict):
             raise ValueError('coal 必须是对象')

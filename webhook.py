@@ -5,6 +5,10 @@
 """
 
 import os, sys, json, time, requests
+from pathlib import Path
+from threading import Lock
+from uuid import uuid4
+from openai import APITimeoutError
 from fastapi import FastAPI, Request, Response, BackgroundTasks
 from datetime import datetime
 
@@ -57,6 +61,10 @@ WEEKLY_DAILY_APP_SECRET = os.environ.get("FEISHU_WEEKLY_DAILY_APP_SECRET", "")
 # 去重
 _processed: dict = {}
 _DEDUP_TTL = 300
+_RENDER_LOCK = Lock()  # Matplotlib 不能在多个群任务中同时修改全局画布。
+_PROJECT_DIR = Path(__file__).resolve().parent
+_TEMP_WORKSPACE = _PROJECT_DIR.parent if os.name == 'nt' else _PROJECT_DIR
+POSTER_TEMP_ROOT = Path(os.environ.get('POSTER_TEMP_ROOT', str(_TEMP_WORKSPACE / '_temp' / 'poster_jobs')))
 
 def _is_processed(msg_id: str, mode: str = "daily") -> bool:
     key = f"{mode}:{msg_id}"
@@ -66,6 +74,16 @@ def _is_processed(msg_id: str, mode: str = "daily") -> bool:
     if key in _processed: return True
     _processed[key] = now
     return False
+
+def _feishu_result(response, operation):
+    response.raise_for_status()
+    result = response.json()
+    if not isinstance(result, dict):
+        raise ValueError(f'{operation}：飞书返回格式异常')
+    if result.get('code', 0) != 0:
+        raise ValueError(f'{operation}失败（飞书代码 {result.get("code")}）：{str(result.get("msg", "未知错误"))[:160]}')
+    return result
+
 
 def get_token(weekly=False, province=False, elec=False, elec_load=False, marketing=False, weekly_daily=False):
     if marketing:
@@ -85,7 +103,10 @@ def get_token(weekly=False, province=False, elec=False, elec_load=False, marketi
     r = requests.post(
         "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
         json={"app_id": aid, "app_secret": asc}, timeout=10)
-    return r.json().get("tenant_access_token", "")
+    token = _feishu_result(r, '获取机器人凭证').get('tenant_access_token')
+    if not token:
+        raise ValueError('未获取到机器人凭证，请检查对应飞书应用配置')
+    return token
 
 def upload_image(img_path: str, token: str) -> str:
     with open(img_path, "rb") as f:
@@ -95,9 +116,11 @@ def upload_image(img_path: str, token: str) -> str:
             data={"image_type": "message"},
             files={"image": ("image.png", f, "image/png")},
             timeout=30)
-    result = r.json()
-    print(f"[upload_image] status={r.status_code} response={result}")
-    return result.get("data", {}).get("image_key", "")
+    result = _feishu_result(r, '上传图片')
+    key = result.get('data', {}).get('image_key')
+    if not key:
+        raise ValueError('飞书上传结果没有 image_key')
+    return key
 
 def upload_file(file_path: str, token: str, file_name: str = None) -> str:
     """上传文件到飞书，返回 file_key"""
@@ -122,11 +145,12 @@ def send_file(chat_id: str, file_key: str, token: str):
         timeout=10)
 
 def send_message(chat_id: str, msg_type: str, content: dict, token: str):
-    requests.post(
+    response = requests.post(
         "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id",
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
         json={"receive_id": chat_id, "msg_type": msg_type, "content": json.dumps(content)},
         timeout=10)
+    return _feishu_result(response, '发送消息')
 
 def _cleanup_old_images(out_dir: str, keep: int = 3):
     """只保留最新的 keep 张图片"""
@@ -146,78 +170,96 @@ def _is_elec_week(text: str) -> bool:
     return any(kw in text[:50] for kw in keywords)
 
 def _run_once(fn, *args, **kwargs):
-    """执行一次，若失败重试一次，仍失败抛出异常"""
+    """串行绘图；等待过久时反馈繁忙，渲染失败只重试一次。"""
+    if not _RENDER_LOCK.acquire(timeout=30):
+        raise TimeoutError('等待绘图资源超时')
     try:
-        return fn(*args, **kwargs)
-    except Exception as e:
-        print(f"[retry] 首次失败: {e}，1秒后重试")
-        time.sleep(1)
-        return fn(*args, **kwargs)
+        try:
+            return fn(*args, **kwargs)
+        except Exception as e:
+            print(f"[retry] 首次失败: {e}，1秒后重试")
+            time.sleep(1)
+            return fn(*args, **kwargs)
+    finally:
+        _RENDER_LOCK.release()
 
 
 def process_in_background(text: str, chat_id: str, mode: str = "daily"):
-    out_path = None
-    weekly    = (mode == "weekly")
-    elec      = (mode == "elec_week")
-    elec_load = (mode == "elec_load")
+    job_id = uuid4().hex
+    started = time.monotonic()
+    token, job_dir = None, None
+    stage = '获取机器人凭证'
+    credentials = {'weekly': mode == 'weekly', 'elec': mode == 'elec_week', 'elec_load': mode == 'elec_load'}
+    def checkpoint(name):
+        nonlocal stage
+        stage = name
+        print(f'[poster {job_id} mode={mode}] {stage} elapsed={time.monotonic()-started:.1f}s', flush=True)
     try:
-        token   = get_token(weekly)
-        out_dir = os.path.join(os.path.dirname(__file__), "output")
-        os.makedirs(out_dir, exist_ok=True)
-        ts = datetime.now().strftime('%Y%m%d%H%M%S')
-
-        if elec_load:
-            data      = parse_elec_load(text)
-            out_path  = os.path.join(out_dir, f"elec_load_{ts}.png")
-            _run_once(render_elec_load_png, data, output_path=out_path)
-            image_key = upload_image(out_path, get_token(elec_load=True))
-            if image_key:
-                send_message(chat_id, "image", {"image_key": image_key}, get_token(elec_load=True))
-                os.remove(out_path)
-            else:
-                send_message(chat_id, "text", {"text": "❌ 图片上传失败"}, get_token(elec_load=True))
-        elif elec:
-            data     = parse_elec_week(text)
-            out_path = os.path.join(out_dir, f"elec_week_{ts}.png")
-            _run_once(render_elec_week_png, data, output_path=out_path)
-            image_key = upload_image(out_path, get_token(elec=True))
-            if image_key:
-                send_message(chat_id, "image", {"image_key": image_key}, get_token(elec=True))
-                os.remove(out_path)
-            else:
-                send_message(chat_id, "text", {"text": "❌ 图片上传失败"}, get_token(elec=True))
-        elif weekly:
-            data     = parse_weekly_report(text)
-            out_path = os.path.join(out_dir, f"weekly_{ts}.png")
-            paths    = _run_once(render_weekly_png, data, output_path=out_path)
-            for p in (paths if isinstance(paths, tuple) else (paths,)):
-                if not p: continue
-                key = upload_image(p, token)
-                if key:
-                    send_message(chat_id, "image", {"image_key": key}, token)
-                else:
-                    send_message(chat_id, "text", {"text": "❌ 图片上传失败"}, token)
-                if os.path.exists(p): os.remove(p)
-        else:
-            data     = parse_daily_report(text)
-            out_path = os.path.join(out_dir, f"daily_{ts}.png")
-            _run_once(render_daily_png, data, output_path=out_path)
-            image_key = upload_image(out_path, token)
-            if image_key:
-                send_message(chat_id, "image", {"image_key": image_key}, token)
-                os.remove(out_path)
-            else:
-                send_message(chat_id, "text", {"text": "❌ 图片上传失败"}, token)
-        _cleanup_old_images(out_dir, keep=3)
-    except Exception as e:
+        handlers = {
+            'daily': (parse_daily_report, render_daily_png),
+            'elec_load': (parse_elec_load, render_elec_load_png),
+            'elec_week': (parse_elec_week, render_elec_week_png),
+            'weekly': (parse_weekly_report, render_weekly_png),
+        }
+        if mode not in handlers:
+            raise ValueError('不支持的海报类型')
+        checkpoint(stage)
+        token = get_token(**credentials)
+        if mode in ('daily', 'elec_load'):
+            # HTTP 回调已确认后才在后台获取凭证及发送提示，避免飞书重试回调。
+            send_message(chat_id, 'text', {'text': '⚙️ 正在解析并生成图片，请稍候；解析超时或失败会在本群提示。'}, token)
+        checkpoint('解析数据')
+        parse, render = handlers[mode]
+        data = parse(text)
+        checkpoint('准备绘图')
+        POSTER_TEMP_ROOT.mkdir(parents=True, exist_ok=True)
+        job_dir = POSTER_TEMP_ROOT / job_id
+        job_dir.mkdir()
+        checkpoint('绘图排版')
+        out_path = str(job_dir / f'{mode}.png')
+        rendered = _run_once(render, data, output_path=out_path)
+        paths = rendered if isinstance(rendered, (tuple, list)) else (rendered,)
+        for path in paths:
+            if not path:
+                continue
+            checkpoint('上传图片')
+            key = upload_image(path, token)
+            if not key:
+                raise ValueError('飞书图片上传结果为空')
+            checkpoint('发送图片')
+            send_message(chat_id, 'image', {'image_key': key}, token)
+        checkpoint('完成')
+    except Exception as exc:
         import traceback
-        err_detail = traceback.format_exc()
-        print(f"[error] {err_detail}")
-        if out_path and os.path.exists(out_path):
-            try: os.remove(out_path)
-            except: pass
-        try: send_message(chat_id, "text", {"text": f"❌ 生成失败：{str(e)}"}, get_token(weekly))
-        except: pass
+        print(f'[poster {job_id} mode={mode}] failed stage={stage} elapsed={time.monotonic()-started:.1f}s\n{traceback.format_exc()}', flush=True)
+        if isinstance(exc, (TimeoutError, APITimeoutError, requests.Timeout)):
+            detail = '等待超时，请稍后重试；若反复出现，请联系管理员检查服务日志。'
+        elif isinstance(exc, ValueError):
+            detail = str(exc)
+        else:
+            detail = f'服务异常（{type(exc).__name__}），请联系管理员查看日志。'
+        try:
+            # 成功与异常回传都使用当前机器人的凭证，不能退回日报机器人。
+            token = token or get_token(**credentials)
+            send_message(chat_id, 'text', {'text': f'❌ {stage}失败：{detail}\n处理编号：{job_id[:12]}'}, token)
+        except Exception:
+            print(f'[poster {job_id}] failed to deliver error notice\n{traceback.format_exc()}', flush=True)
+    finally:
+        if job_dir is not None:
+            # 只清理本任务新建的普通文件，不遍历链接或不明子目录。
+            if job_dir.parent.resolve() == POSTER_TEMP_ROOT.resolve() and not job_dir.is_symlink() and not getattr(job_dir, 'is_junction', lambda: False)():
+                try:
+                    for child in job_dir.iterdir():
+                        if child.is_file() or child.is_symlink():
+                            child.unlink()
+                    job_dir.rmdir()
+                    try:
+                        POSTER_TEMP_ROOT.rmdir()
+                    except OSError:
+                        pass
+                except OSError as cleanup_error:
+                    print(f'[poster {job_id}] cleanup failed: {cleanup_error}', flush=True)
+
 
 
 def process_file_in_background(file_key: str, msg_id: str, chat_id: str):
@@ -527,10 +569,11 @@ async def _handle_webhook(request: Request, background_tasks: BackgroundTasks, m
         except:
             return Response("ok")
         if not text: return Response("ok")
-        if mode == "elec_week":
+        if mode in ('daily', 'elec_load'):
+            background_tasks.add_task(process_in_background, text, chat_id, mode)
+            return Response('ok', status_code=200)
+        elif mode == "elec_week":
             tok = get_token(elec=True)
-        elif mode == "elec_load":
-            tok = get_token(elec_load=True)
         elif mode == "marketing":
             tok = get_token(marketing=True)
             send_message(chat_id, "text", {"text": "⚙️ 正在生成 Word 文档，请稍候..."}, tok)
