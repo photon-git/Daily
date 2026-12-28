@@ -87,10 +87,12 @@ def draw_panel(layout, foreground='#00524F', background='#FFFFFF', justify=False
         if not justify or i in layout['paragraph_ends'] or len(units)<2 or extra<0:
             draw.text((layout['pad'],y),line,font=layout['font'],fill=foreground,anchor='lt')
             continue
+        # 同行共用基线，避免把顿号、逗号等短字形提到汉字顶部。
+        baseline = y - draw.textbbox((0, 0), line, font=layout['font'], anchor='ls')[1]
         prefix = indent
         gap = extra/(len(units)-1)
         for j,unit in enumerate(units):
             x = layout['pad']+draw.textlength(prefix,font=layout['font'])+j*gap
-            draw.text((x,y),unit,font=layout['font'],fill=foreground,anchor='lt')
+            draw.text((x,baseline),unit,font=layout['font'],fill=foreground,anchor='ls')
             prefix += unit
     return np.asarray(image)  # uint8，避免将大块正文转换为 float64 后占用额外内存。
