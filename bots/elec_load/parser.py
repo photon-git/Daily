@@ -4,6 +4,7 @@ elec_load parser
 """
 
 import os, json, re
+from time import monotonic
 from openai import OpenAI
 
 SUMMER_SYSTEM_PROMPT = """你是电力系统负荷数据解析专家。
@@ -172,22 +173,35 @@ def parse_elec_load(raw_text: str, season: str = 'winter') -> dict:
         timeout=60.0,
         max_retries=0,
     )
-    response = client.chat.completions.create(
-        model="deepseek-v4-flash",
-        max_tokens=4000,
-        messages=[
-            {"role": "system", "content": prompt},
-            {"role": "user",   "content": f"（今天是{today}，仅当输入中没有明确日期时才参考此日期）\n\n{raw_text}"},
-        ],
-        response_format={"type": "json_object"},
-    )
-    text = (response.choices[0].message.content or '').strip()
-    print(f"[elec_load parser] finish_reason={response.choices[0].finish_reason}")
-    print(f"[elec_load parser] raw response: {text[:500]}")
-    if not text:
-        raise ValueError("DeepSeek 返回空内容")
-    if response.choices[0].finish_reason != 'stop':
-        raise ValueError('DeepSeek 未完整返回预警日报数据')
+    user_text = f"（今天是{today}，仅当输入中没有明确日期时才参考此日期）\n\n{raw_text}"
+    deadline = monotonic() + 60
+    for attempt in (1, 2):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError('预警日报解析超时')
+        response = client.chat.completions.create(
+            model="deepseek-v4-flash",
+            max_tokens=8192,
+            timeout=remaining if attempt == 1 else min(remaining, 20),
+            extra_body={"thinking": {"type": "disabled"}},
+            messages=[
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": user_text},
+            ],
+            response_format={"type": "json_object"},
+        )
+        choice = response.choices[0] if response.choices else None
+        finish = choice.finish_reason if choice else None
+        text = (choice.message.content or '').strip() if choice else ''
+        print(f"[elec_load parser] attempt={attempt} finish_reason={finish} "
+              f"chars={len(text)} response_id={getattr(response, 'id', None)}", flush=True)
+        if choice and finish != 'stop' and not (finish == 'length' and not text and attempt == 1):
+            raise ValueError('DeepSeek 未完整返回预警日报数据，请稍后重试')
+        if text:
+            break
+        if attempt == 2:
+            raise ValueError('DeepSeek 连续两次返回空内容，请稍后重新发送原文')
+        prompt += '\n直接输出一个完整的 JSON 对象，从 { 开始到 } 结束，不要解释、代码围栏或空白前缀。'
     match = re.search(r'\{.*\}', text, re.DOTALL)
     data = json.loads(match.group() if match else text)
     if not isinstance(data, dict):

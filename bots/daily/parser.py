@@ -74,7 +74,7 @@ def parse_daily_report(raw_text: str) -> dict:
     )
     response = client.chat.completions.create(
         model="deepseek-v4-flash",
-        max_tokens=4000,
+        max_tokens=8192,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": raw_text},

@@ -16,6 +16,32 @@ from bots.elec_load.text_panel import layout_panel, draw_panel, NO_START
 
 
 class LongNoteTests(unittest.TestCase):
+    def test_blank_retry_preserves_original_note(self):
+        note = LONG_WINTER_EXAMPLE['note']
+        success = Mock(choices=[Mock(finish_reason='stop', message=Mock(
+            content=json.dumps(dict(LONG_WINTER_EXAMPLE, note=''))))])
+        for finish in ('stop', 'length'):
+            blank = Mock(choices=[Mock(finish_reason=finish, message=Mock(content='  \n'))])
+            with patch.object(parser, 'OpenAI') as sdk:
+                create = sdk.return_value.chat.completions.create
+                create.side_effect = [blank, success]
+                result = parser.parse_elec_load(note)
+                self.assertEqual(result['note'], note)
+                self.assertEqual(result['coal']['import_price'], '1324')
+                first, second = create.call_args_list
+                self.assertEqual(first.kwargs['messages'][1], second.kwargs['messages'][1])
+                self.assertLessEqual(second.kwargs['timeout'], 20)
+
+    def test_blank_retry_stops_and_respects_remaining_time(self):
+        with patch.object(parser, 'OpenAI') as sdk, patch.object(parser, 'monotonic', side_effect=[0, 0, 56]):
+            create = sdk.return_value.chat.completions.create
+            create.side_effect = [Mock(choices=[]), Mock(choices=[Mock(
+                finish_reason='stop', message=Mock(content=None))])]
+            with self.assertRaisesRegex(ValueError, '连续两次'):
+                parser.parse_elec_load('测试')
+            self.assertEqual(create.call_count, 2)
+            self.assertEqual(create.call_args.kwargs['timeout'], 4)
+
     def test_full_list_fits_without_lost_characters_or_orphan_parentheses(self):
         note = LONG_WINTER_EXAMPLE['note']
         layout = layout_panel(note, 1766, 50)

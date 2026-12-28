@@ -59,7 +59,7 @@ def parse_elec_week(raw_text: str) -> dict:
     for attempt in range(3):
         response = client.chat.completions.create(
             model="deepseek-v4-flash",
-            max_tokens=4000,
+            max_tokens=8192,
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user",   "content": raw_text},
